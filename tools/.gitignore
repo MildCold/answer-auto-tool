@@ -1,0 +1,6 @@
+# secrets / local state — never commit these
+config.json
+config.json.bak
+*.log
+*.bak
+ocr_daemon.log
