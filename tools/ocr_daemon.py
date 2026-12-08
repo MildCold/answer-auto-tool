@@ -43,7 +43,13 @@ def build_payload(result):
             ys = [float(p[1]) for p in box]
             x0, x1 = min(xs), max(xs)
             y0, y1 = min(ys), max(ys)
-            cleaned = "".join(str(text).split())
+            # Collapse runs of whitespace to ONE space instead of deleting them.
+            # Deleting was wrong: in code a space is syntax (`int x = 5;` became
+            # `intx=5;`, `return a;` became `returna;`), and in fill-in answers
+            # it separates the words of the answer. Spaces that RapidOCR adds
+            # between CJK glyphs are removed later by Normalize-OcrText, which
+            # knows about CJK adjacency and this layer does not.
+            cleaned = " ".join(str(text).split())
             if not cleaned:
                 continue
             lines.append({
