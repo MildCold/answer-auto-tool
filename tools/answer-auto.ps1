@@ -551,7 +551,7 @@ $cfg | Add-Member -NotePropertyName inject -NotePropertyValue $(if ($null -ne $c
 $cfg | Add-Member -NotePropertyName enterAfter -NotePropertyValue $(if ($null -ne $cfg.enterAfter) { $cfg.enterAfter } else { $false }) -Force
 if ($null -eq $cfg.clickChoices) { $cfg | Add-Member -NotePropertyName clickChoices -NotePropertyValue $true -Force }
 if ($null -eq $cfg.ocrContrast) { $cfg | Add-Member -NotePropertyName ocrContrast -NotePropertyValue 1.0 -Force }
-if ($null -eq $cfg.answerOnly) { $cfg | Add-Member -NotePropertyName answerOnly -NotePropertyValue $false -Force }
+if ($null -eq $cfg.answerOnly) { $cfg | Add-Member -NotePropertyName answerOnly -NotePropertyValue $true -Force }
 # Off by default: the window shows the answer and nothing else.
 if ($null -eq $cfg.showText) { $cfg | Add-Member -NotePropertyName showText -NotePropertyValue $false -Force }
 if ($null -eq $cfg.mouseAnchor) { $cfg | Add-Member -NotePropertyName mouseAnchor -NotePropertyValue $true -Force }
@@ -579,8 +579,7 @@ $cfg | Add-Member -NotePropertyName systemPrompt -NotePropertyValue $(if ($cfg.s
 if (-not $cfg.systemPrompt) {
     # Default prompt lives in config.json (UTF-8). This fallback is ASCII on purpose
     # so the script itself never depends on source-file encoding.
-        $p1 = [string][char]0x53EA + [string][char]0x8F93 + [string][char]0x51FA + [string][char]0x7B54 + [string][char]0x6848
-    $cfg.systemPrompt = 'Answer ONE question from OCR text. Output STRICT JSON only.' +
+        $cfg.systemPrompt = 'Answer ONE question from OCR text. Output STRICT JSON only.' +
         ' Choice: {"type":"choice","answer":"B"}  (multi: "ABD")' +
         ' True/false: {"type":"choice","answer":"T"} or "F"' +
         ' Fill-in: {"type":"fill","text":"..."}' +
@@ -716,8 +715,20 @@ function Ocr-Bitmap([System.Drawing.Bitmap]$bmp) {
 function Get-PythonExe {
     if ($cfg.pythonPath -and (Test-Path -LiteralPath $cfg.pythonPath)) { return $cfg.pythonPath }
 
-    $candidates = @(
-        'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe',
+    $candidates = @()
+
+    # DeepSeek Harness ?????????????????DSH ????????????????????
+    # ????????????????????????????????????????? clone ??????????
+    if ($env:USERPROFILE) {
+        $runtimes = Join-Path $env:USERPROFILE '.dsh\dsh-runtimes'
+        if (Test-Path -LiteralPath $runtimes) {
+            foreach ($d in @(Get-ChildItem -LiteralPath $runtimes -Directory -ErrorAction SilentlyContinue)) {
+                $candidates += (Join-Path $d.FullName 'dependencies\python\python.exe')
+            }
+        }
+    }
+
+    $candidates += @(
         'C:\Program Files\Python313\python.exe',
         'C:\Program Files\Python312\python.exe',
         'C:\Program Files\Python311\python.exe',
@@ -1258,7 +1269,19 @@ function ConvertFrom-ModelAnswer([string]$raw) {
 
             if ($type -eq 'choice' -and $obj.PSObject.Properties['answer']) {
                 $a = ([string]$obj.answer).Trim().ToUpper()
-                # keep only A-F characters
+
+                # ????? the default prompt tells the model to answer T or F.
+                # Filtering to [A-F] silently dropped T (empty -> "no usable
+                # answer") and turned F into option F. Keep both as-is; the
+                # caller decides later whether a lone F is an option letter by
+                # looking at the option letters actually present on screen.
+                if ($a -eq 'T' -or $a -eq 'F') {
+                    return [pscustomobject]@{
+                        Type = 'choice'; Answer = $a; ChoiceOnly = $true
+                    }
+                }
+
+                # Multiple choice: keep only A-F characters
                 $a = ($a.ToCharArray() | Where-Object { $_ -match '[A-F]' }) -join ''
                 if ($a.Length -gt 0) {
                     return [pscustomobject]@{
@@ -1642,18 +1665,12 @@ function Invoke-RegionCycle {
 
     $answer = $parsed.Answer
 
-    
-if ($script:answerOnlyMode) {
-    
-    Show-Answer $answer
-    
-    try { Set-Clipboard -Value $answer } catch { }
-    
-    Write-Log ("answer-only: " + $answer)
-    
-    return
-    
-}
+    if ($script:answerOnlyMode) {
+        Show-Answer $answer
+        try { Set-Clipboard -Value $answer } catch { }
+        Write-Log ("answer-only: " + $answer)
+        return
+    }
 
     if ($NoInject) {
         try { Set-Clipboard -Value $answer } catch { }
@@ -1911,18 +1928,12 @@ function Invoke-Cycle {
 
     $answer = $parsed.Answer
 
-    
-if ($script:answerOnlyMode) {
-    
-    Show-Answer $answer
-    
-    try { Set-Clipboard -Value $answer } catch { }
-    
-    Write-Log ("answer-only: " + $answer)
-    
-    return
-    
-}
+    if ($script:answerOnlyMode) {
+        Show-Answer $answer
+        try { Set-Clipboard -Value $answer } catch { }
+        Write-Log ("answer-only: " + $answer)
+        return
+    }
 
     if ($NoInject) {
         try { Set-Clipboard -Value $answer } catch { }

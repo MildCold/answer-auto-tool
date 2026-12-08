@@ -73,9 +73,15 @@ function Find-PythonCandidates {
     }
     foreach ($d in $dirs) { $list.Add((Join-Path $d 'python.exe')) }
 
-    # 4) DeepSeek Harness 自带的运行时（answer-auto.ps1 里写死的第一候选）
-    $dshPy = 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
-    $list.Add($dshPy)
+    # 4) DeepSeek Harness 自带的运行时（装了 DSH 才有），按当前用户展开
+    if ($env:USERPROFILE) {
+        $runtimes = Join-Path $env:USERPROFILE '.dsh\dsh-runtimes'
+        if (Test-Path -LiteralPath $runtimes) {
+            foreach ($d in @(Get-ChildItem -LiteralPath $runtimes -Directory -ErrorAction SilentlyContinue)) {
+                $list.Add((Join-Path $d.FullName 'dependencies\python\python.exe'))
+            }
+        }
+    }
 
     # 5) PATH
     try {
