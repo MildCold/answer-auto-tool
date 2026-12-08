@@ -718,15 +718,37 @@ function Get-PythonExe {
 
     $candidates = @(
         'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe',
+        'C:\Program Files\Python313\python.exe',
         'C:\Program Files\Python312\python.exe',
-        'C:\Program Files\Python311\python.exe'
+        'C:\Program Files\Python311\python.exe',
+        'C:\Python313\python.exe',
+        'C:\Python312\python.exe',
+        'C:\Python311\python.exe'
     )
+    # python.org's installer puts a per-user install here by default, which is
+    # not on PATH unless the user ticked the box.
+    if ($env:LOCALAPPDATA) {
+        foreach ($v in '313', '312', '311', '310', '39') {
+            $candidates += (Join-Path $env:LOCALAPPDATA ('Programs\Python\Python' + $v + '\python.exe'))
+        }
+    }
     foreach ($c in $candidates) {
         if (Test-Path -LiteralPath $c) { return $c }
     }
 
     $cmd = Get-Command python -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
+
+    # Last resort: the py launcher, which knows where python lives even when it
+    # is not on PATH.
+    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+    if ($pyLauncher) {
+        try {
+            $exe = (& $pyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
+            if ($exe -and (Test-Path -LiteralPath $exe.Trim())) { return $exe.Trim() }
+        }
+        catch { }
+    }
     return $null
 }
 
@@ -735,8 +757,9 @@ function Start-OcrDaemon {
 
     $py = Get-PythonExe
     if (-not $py) {
-        throw "Python not found. Set pythonPath in config.json, or set ocrBackend to 'windows'."
+        throw "Python not found. Install it from python.org (tick 'Add python.exe to PATH'), then run:  pip install rapidocr-onnxruntime  - or set pythonPath in config.json, or set ocrBackend to 'windows'."
     }
+    Write-Log ("python: " + $py)
 
     $daemon = Join-Path $scriptDir 'ocr_daemon.py'
     if (-not (Test-Path -LiteralPath $daemon)) {
