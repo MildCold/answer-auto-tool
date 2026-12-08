@@ -1183,16 +1183,33 @@ public static class DshFindWindow
 
 # ---------------- API call ----------------
 function Ask-Model([string]$questionText) {
+    # deepseek-reasoner thinks before answering: it rejects temperature and
+    # needs a much longer timeout. Its answer still arrives in message.content
+    # (the chain of thought is in reasoning_content), so parsing is unchanged.
+    $isReasoner = ([string]$cfg.model -like "*reasoner*")
+
     $body = @{
         model   = $cfg.model
         messages = @(
             @{ role = 'system'; content = $cfg.systemPrompt },
             @{ role = 'user'; content = $questionText }
         )
-        temperature = 0
-        max_tokens  = 256
+        # The reasoner spends its max_tokens on the chain of thought too, so a
+        # small budget leaves content empty and the answer silently lost.
+        max_tokens  = $(if ($isReasoner) { 8192 } else { 512 })
         stream      = $false
-    } | ConvertTo-Json -Depth 6
+    }
+    if (-not $isReasoner) {
+        # Sampling only matters when several answers are compared, so a single
+        # call stays at temperature 0 and voting raises it to get variety.
+        $temp = 0
+        if ([int]$cfg.voteCount -gt 1) { $temp = 0.7 }
+        $body["temperature"] = $temp
+    }
+    $body = $body | ConvertTo-Json -Depth 6
+
+    $timeoutSec = 90
+    if ($isReasoner) { $timeoutSec = 240 }
 
     $headers = @{
         'Authorization' = 'Bearer ' + $cfg.apiKey
@@ -1209,7 +1226,7 @@ function Ask-Model([string]$questionText) {
     while ($true) {
         $attempt++
         try {
-            $resp = Invoke-WebRequest -Uri $cfg.apiUrl -Method Post -Headers $headers -Body $bytes -UseBasicParsing -TimeoutSec 90
+            $resp = Invoke-WebRequest -Uri $cfg.apiUrl -Method Post -Headers $headers -Body $bytes -UseBasicParsing -TimeoutSec $timeoutSec
             break
         }
         catch {
@@ -1239,7 +1256,13 @@ function Ask-Model([string]$questionText) {
     }
 
     $json = [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray()) | ConvertFrom-Json
-    return $json.choices[0].message.content
+    $choice = $json.choices[0]
+    $content = [string]$choice.message.content
+    if ([string]::IsNullOrWhiteSpace($content)) {
+        Write-Log ("empty content: finish_reason=" + $choice.finish_reason + " usage=" + ($json.usage | ConvertTo-Json -Compress))
+        throw ("Model returned empty content (finish_reason=" + $choice.finish_reason + "). deepseek-reasoner spends max_tokens on its chain of thought; raise max_tokens.")
+    }
+    return $content
 }
 
 function Clean-Answer([string]$raw) {
