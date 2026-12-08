@@ -6,7 +6,7 @@
 | `run-answer-auto.cmd` | 启动器（双击即用） |
 | `ocr_daemon.py` | RapidOCR 常驻进程（由主程序自动拉起，不用手动跑） |
 | `ocr-prep.cs` | 退回系统 OCR 时的预处理（放大/反色） |
-| `setup-python.ps1` | 自动找 Python、查 OCR 依赖、写进 config.json |
+| `setup-python.ps1` | 自动找 Python、查 OCR 依赖、写进 config.json；`-Install` 连 Python 本体都自动装 |
 | `diagnose.ps1` | 诊断：列出窗口、试抓屏、看 OCR 读到了什么 |
 | `test-key.ps1` | 测 API Key 是否有效 |
 | `fix-input.ps1` | 键盘卡住时急救 |

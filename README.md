@@ -1,4 +1,4 @@
-# 答题助手 · 屏幕识别 + AI 作答
+﻿# 答题助手 · 屏幕识别 + AI 作答
 
 一个 Windows 小工具：按下热键 → 截取题目区域 → OCR 识别 → 问大模型 → 把答案打在命令行窗口里。
 
@@ -27,7 +27,13 @@
 
 ## 快速开始
 
-1. 装 Python 依赖（只需一次）：
+1. 准备 Python 和 OCR 依赖（只需一次）。自动版：
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File tools\setup-python.ps1 -Install
+   ```
+
+   它会自己找 Python；一个都没装就先装 Python，然后装依赖。手动版就是：
 
    ```powershell
    pip install rapidocr-onnxruntime

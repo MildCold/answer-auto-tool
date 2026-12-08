@@ -11,7 +11,10 @@
       4. 把路径写进 config.json 的 pythonPath
 
 .PARAMETER Install
-    选中的 Python 没装依赖时，直接 pip install rapidocr-onnxruntime。
+    全自动模式：
+      - 一个 Python 都没有  -> 先用 winget 装 Python 3.12，再继续
+      - 选中的没装 OCR 依赖 -> 直接 pip install rapidocr-onnxruntime
+    不加这个参数时只扫描和写配置，缺什么只提示、不动手。
 
 .PARAMETER DryRun
     只显示扫描结果，不写 config.json。
@@ -23,7 +26,8 @@
 #>
 param(
     [switch]$Install,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$SimulateNoPython
 )
 
 $ErrorActionPreference = 'Stop'
@@ -128,12 +132,46 @@ foreach ($c in @(Find-PythonCandidates)) {
     $i = Get-PythonInfo $c
     if ($null -ne $i) { $infos += $i }
 }
+if ($SimulateNoPython) { $infos = @() }   # 仅供测试"一台全新电脑"的分支
 
 if ($infos.Count -eq 0) {
     Write-Host ''
-    Write-Host '没找到任何能用的 Python。' -ForegroundColor Red
-    Write-Host '去 python.org 装一个（3.11 或 3.12），安装时勾上 Add python.exe to PATH。' -ForegroundColor Yellow
-    exit 1
+    Write-Host '本机没有找到任何可用的 Python。' -ForegroundColor Red
+    if (-not $Install) {
+        Write-Host '加上 -Install 就会自动装（需要联网）：' -ForegroundColor Yellow
+        Write-Host '  powershell -ExecutionPolicy Bypass -File setup-python.ps1 -Install' -ForegroundColor Gray
+        Write-Host '或者手动装：https://www.python.org/downloads/  安装时勾 Add python.exe to PATH' -ForegroundColor Gray
+        exit 1
+    }
+
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if (-not $winget) {
+        Write-Host '这台机器没有 winget，没法自动装。手动装：https://www.python.org/downloads/' -ForegroundColor Red
+        Write-Host '装的时候勾上 Add python.exe to PATH，装完重跑本脚本。' -ForegroundColor Yellow
+        exit 1
+    }
+
+    Write-Host '用 winget 安装 Python 3.12（约 25 MB，可能要几分钟）...' -ForegroundColor Yellow
+    & winget install --id Python.Python.3.12 -e --silent --accept-package-agreements --accept-source-agreements
+    $wingetExit = $LASTEXITCODE
+    if ($wingetExit -ne 0) {
+        Write-Host ''
+        Write-Host ('winget 返回 ' + $wingetExit + '，没装成功。') -ForegroundColor Red
+        Write-Host '常见原因：网络/代理不通、需要管理员权限、或系统太旧没有 App Installer。' -ForegroundColor Yellow
+        Write-Host '手动装最快：https://www.python.org/downloads/（勾 Add python.exe to PATH）' -ForegroundColor Yellow
+        exit 1
+    }
+
+    Write-Host '装完了，重新扫描 ...' -ForegroundColor Cyan
+    $infos = @()
+    foreach ($c in @(Find-PythonCandidates)) {
+        $i = Get-PythonInfo $c
+        if ($null -ne $i) { $infos += $i }
+    }
+    if ($infos.Count -eq 0) {
+        Write-Host '安装完成但当前会话还看不到它。重开一个命令行窗口，再跑一次本脚本即可。' -ForegroundColor Yellow
+        exit 1
+    }
 }
 
 Write-Host ''
