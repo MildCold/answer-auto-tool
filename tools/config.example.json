@@ -27,5 +27,6 @@
     "pythonPath":  "",
     "answerOnly":  true,
     "captureMode":  "foreground",
-    "ocrTimeoutMs":  60000
+    "ocrTimeoutMs":  60000,
+    "showText":  true
 }

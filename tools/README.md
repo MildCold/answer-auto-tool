@@ -1,4 +1,4 @@
-# 答题平台输入工具
+﻿# 答题平台输入工具
 
 | 文件 | 用途 |
 |---|---|
@@ -154,6 +154,8 @@ powershell -ExecutionPolicy Bypass -File answer-auto.ps1 -Once -Countdown 3
 | `choicePreviewSec` | 点击前倒计时秒数，默认 2 |
 | `delayMs` | 打字符间隔毫秒，默认 8；丢字就调到 30 |
 | `cropTop` | 窗口模式下裁掉顶部多少像素 |
+| `answerOnly` | true 时只打印答案，不点击、不输入 |
+| `showText` | false 时窗口里只有答案；true 会额外打出抓取信息、OCR 原文、过程 |
 | `inject` | false 时只复制答案到剪贴板，不自动输入 |
 
 ---

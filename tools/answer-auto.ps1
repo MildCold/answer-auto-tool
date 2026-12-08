@@ -491,16 +491,24 @@ function Write-Log([string]$msg) {
 # that failure mode.
 try { Write-Log ("console: " + [DshAutoNative]::DisableQuickEdit()) } catch { }
 
-# Big, obvious answer line for answer-only mode. Built from code points so the
-# script source stays pure ASCII.
-function Show-AnswerBanner([string]$answer) {
-    $label = [string][char]0x7B54 + [string][char]0x6848
-    $bar = '============================================'
-    Write-Host ''
-    Write-Host $bar -ForegroundColor DarkCyan
-    Write-Host ('   ' + $label + ' :  ' + $answer) -ForegroundColor Yellow
-    Write-Host $bar -ForegroundColor DarkCyan
-    Write-Host ''
+# The answer line. Nothing else: no label, no frame. showText only decides
+# whether the surrounding noise (capture info, OCR dump, model chatter) is
+# echoed as well - the answer itself is always printed.
+function Show-Answer([string]$answer) {
+    if ($cfg.showText) {
+        Write-Host $answer -ForegroundColor Yellow
+    }
+    else {
+        Write-Host $answer
+    }
+}
+
+# Progress chatter. Silent unless showText is on, so the window only carries the
+# answer. Errors and warnings never go through here - they must stay visible.
+function Write-Info([string]$msg, [string]$color = 'Gray') {
+    if ($cfg.showText) {
+        Write-Host $msg -ForegroundColor $color
+    }
 }
 
 # Record the ABI layout once, so the log proves which offsets are really used.
@@ -544,12 +552,15 @@ $cfg | Add-Member -NotePropertyName enterAfter -NotePropertyValue $(if ($null -n
 if ($null -eq $cfg.clickChoices) { $cfg | Add-Member -NotePropertyName clickChoices -NotePropertyValue $true -Force }
 if ($null -eq $cfg.ocrContrast) { $cfg | Add-Member -NotePropertyName ocrContrast -NotePropertyValue 1.0 -Force }
 if ($null -eq $cfg.answerOnly) { $cfg | Add-Member -NotePropertyName answerOnly -NotePropertyValue $false -Force }
+# Off by default: the window shows the answer and nothing else.
+if ($null -eq $cfg.showText) { $cfg | Add-Member -NotePropertyName showText -NotePropertyValue $false -Force }
 if ($null -eq $cfg.mouseAnchor) { $cfg | Add-Member -NotePropertyName mouseAnchor -NotePropertyValue $true -Force }
 if ($null -eq $cfg.restoreCursor) { $cfg | Add-Member -NotePropertyName restoreCursor -NotePropertyValue $true -Force }
 if ($null -eq $cfg.ocrEnhance) { $cfg | Add-Member -NotePropertyName ocrEnhance -NotePropertyValue $true -Force }
 if ($null -eq $cfg.ocrBackend) { $cfg | Add-Member -NotePropertyName ocrBackend -NotePropertyValue 'rapidocr' -Force }
 if ($null -eq $cfg.pythonPath) { $cfg | Add-Member -NotePropertyName pythonPath -NotePropertyValue '' -Force }
 if ($null -eq $cfg.rapidUpscale) { $cfg | Add-Member -NotePropertyName rapidUpscale -NotePropertyValue 2.0 -Force }
+if ($null -eq $cfg.rapidMaxSide) { $cfg | Add-Member -NotePropertyName rapidMaxSide -NotePropertyValue 2200 -Force }
 if ($null -eq $cfg.ocrTimeoutMs) { $cfg | Add-Member -NotePropertyName ocrTimeoutMs -NotePropertyValue 60000 -Force }
 if ($null -eq $cfg.ocrUpscale) { $cfg | Add-Member -NotePropertyName ocrUpscale -NotePropertyValue 2.0 -Force }
 if ($null -eq $cfg.captureMode) {
@@ -758,9 +769,13 @@ function Start-OcrDaemon {
     # and the worker deadlocks mid-frame. The worker sends its own diagnostics
     # to ocr_daemon.log instead, which leaves this pipe empty.
     $readyTask = $proc.StandardOutput.ReadLineAsync()
-    if (-not $readyTask.Wait([int]$cfg.ocrTimeoutMs)) {
+    # Loading the ONNX models can take far longer on a loaded machine than the
+    # 1.3 s measured on an idle one, so startup gets a more generous budget than
+    # a single frame does.
+    $readyTimeout = [Math]::Max([int]$cfg.ocrTimeoutMs, 120000)
+    if (-not $readyTask.Wait($readyTimeout)) {
         try { $proc.Kill() } catch { }
-        throw ("RapidOCR worker did not become ready within " + $cfg.ocrTimeoutMs + " ms.")
+        throw ("RapidOCR worker did not become ready within " + $readyTimeout + " ms. Close other copies of this tool and try again.")
     }
     $ready = $readyTask.Result
     if ($ready -ne 'READY 3') {
@@ -806,6 +821,17 @@ function Invoke-RapidOcr([System.Drawing.Bitmap]$bmp) {
     $scale = 1.0
     if ($null -ne $cfg.rapidUpscale) { $scale = [double]$cfg.rapidUpscale }
     if ($scale -lt 1.0) { $scale = 1.0 }
+
+    # Cap the pixel count after upscaling. A large region at x2 becomes a huge
+    # image (1600x1200 -> 3200x2400) and OCR then burns 20-30 s of CPU on it,
+    # which in turn makes a freshly spawned worker look "dead" because loading
+    # the models competes with it. 2200 keeps x2 for ordinary quiz regions.
+    $maxSide = 2200
+    if ($null -ne $cfg.rapidMaxSide) { $maxSide = [int]$cfg.rapidMaxSide }
+    $longSide = [Math]::Max($bmp.Width, $bmp.Height)
+    if ($longSide -gt 0 -and ($longSide * $scale) -gt $maxSide) {
+        $scale = [Math]::Max(1.0, [double]$maxSide / [double]$longSide)
+    }
 
     $work = $bmp
     if ($scale -gt 1.01) {
@@ -1531,7 +1557,7 @@ function Find-OptionAnchor($words, [string]$letter) {
 }
 
 function Invoke-RegionCycle {
-    Write-Host ("Capturing region: {0}x{1} at ({2},{3})" -f $cfg.regionWidth, $cfg.regionHeight, $cfg.regionLeft, $cfg.regionTop) -ForegroundColor Cyan
+    Write-Info ("Capturing region: {0}x{1} at ({2},{3})" -f $cfg.regionWidth, $cfg.regionHeight, $cfg.regionLeft, $cfg.regionTop) 'Cyan'
 
     $bmp = New-Object System.Drawing.Bitmap($cfg.regionWidth, $cfg.regionHeight)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -1569,13 +1595,17 @@ function Invoke-RegionCycle {
     }
     if ($text.Length -gt $cfg.maxChars) { $text = $text.Substring(0, $cfg.maxChars) }
 
-    Write-Host "--- OCR ---" -ForegroundColor DarkGray
-    Write-Host $text -ForegroundColor DarkGray
-    Write-Host "-----------" -ForegroundColor DarkGray
+    Write-Info "--- OCR ---" 'DarkGray'
+    Write-Info $text 'DarkGray'
+    Write-Info "-----------" 'DarkGray'
 
-    if ($CaptureOnly) { Write-Log ("capture-only region, ocr chars=" + $text.Length); return }
+    if ($CaptureOnly) {
+        Write-Log ("capture-only region, ocr chars=" + $text.Length)
+        Write-Host $text
+        return
+    }
 
-    Write-Host "Asking model..." -ForegroundColor Cyan
+    Write-Info "Asking model..." 'Cyan'
     $raw = Ask-Model $text
     $parsed = ConvertFrom-ModelAnswer $raw
 
@@ -1588,12 +1618,11 @@ function Invoke-RegionCycle {
     }
 
     $answer = $parsed.Answer
-    Write-Host ("Answer: {0}" -f $answer) -ForegroundColor Green
 
     
 if ($script:answerOnlyMode) {
     
-    Show-AnswerBanner $answer
+    Show-Answer $answer
     
     try { Set-Clipboard -Value $answer } catch { }
     
@@ -1687,7 +1716,7 @@ if ($script:answerOnlyMode) {
             $screenX = [int]$cfg.regionLeft + [int]($targetX / $ocrFactor)
             $screenY = [int]$cfg.regionTop + [int]($targetY / $ocrFactor)
 
-            Write-Host ("Will click option {0} at screen ({1},{2})  via {3}" -f $answer, $screenX, $screenY, $how) -ForegroundColor Cyan
+            Write-Info ("Will click option {0} at screen ({1},{2})  via {3}" -f $answer, $screenX, $screenY, $how) 'Cyan'
             if ($cfg.choicePreviewSec -gt 0) {
                 Write-Host ("Preview: clicking in {0}s." -f $cfg.choicePreviewSec) -ForegroundColor Yellow
                 Start-Sleep -Seconds $cfg.choicePreviewSec
@@ -1751,7 +1780,7 @@ function Invoke-Cycle {
         return
     }
 
-    Write-Host ("Capturing window: {0}" -f $targetTitle) -ForegroundColor Cyan
+    Write-Info ("Capturing window: {0}" -f $targetTitle) 'Cyan'
 
     $bmp = Capture-Window $hwnd
     if ($null -eq $bmp) {
@@ -1836,16 +1865,17 @@ function Invoke-Cycle {
         $text = $text.Substring(0, $cfg.maxChars)
     }
 
-    Write-Host "--- OCR ---" -ForegroundColor DarkGray
-    Write-Host $text -ForegroundColor DarkGray
-    Write-Host "-----------" -ForegroundColor DarkGray
+    Write-Info "--- OCR ---" 'DarkGray'
+    Write-Info $text 'DarkGray'
+    Write-Info "-----------" 'DarkGray'
 
     if ($CaptureOnly) {
         Write-Log ("capture-only, ocr chars=" + $text.Length)
+        Write-Host $text
         return
     }
 
-    Write-Host "Asking model..." -ForegroundColor Cyan
+    Write-Info "Asking model..." 'Cyan'
     $raw = Ask-Model $text
     $parsed = ConvertFrom-ModelAnswer $raw
 
@@ -1857,12 +1887,11 @@ function Invoke-Cycle {
     }
 
     $answer = $parsed.Answer
-    Write-Host ("Answer: {0}" -f $answer) -ForegroundColor Green
 
     
 if ($script:answerOnlyMode) {
     
-    Show-AnswerBanner $answer
+    Show-Answer $answer
     
     try { Set-Clipboard -Value $answer } catch { }
     
@@ -1887,7 +1916,7 @@ if ($script:answerOnlyMode) {
                 (($optionLetters.Count -ge 1) -or ($winGroup.Count -ge 2))
 
     if ($isChoice) {
-        Write-Host ("Detected choice question, options: " + ($optionLetters -join ' ')) -ForegroundColor Cyan
+        Write-Info ("Detected choice question, options: " + ($optionLetters -join ' ')) 'Cyan'
 
         if (-not $cfg.clickChoices) {
             Write-Host "clickChoices is false; typing the letter instead." -ForegroundColor Yellow
@@ -1937,7 +1966,7 @@ if ($script:answerOnlyMode) {
                 $screenX = $rect.Left + [int]($targetX / $ocrFactor)
                 $screenY = $rect.Top + [int]($targetY / $ocrFactor)
 
-                Write-Host ("Will click option {0} at screen ({1},{2})  via {3}" -f $answer, $screenX, $screenY, $how) -ForegroundColor Cyan
+                Write-Info ("Will click option {0} at screen ({1},{2})  via {3}" -f $answer, $screenX, $screenY, $how) 'Cyan'
 
                 if ($cfg.choicePreviewSec -gt 0) {
                     Write-Host ("Preview: clicking in {0}s. Move the mouse away if this looks wrong." -f $cfg.choicePreviewSec) -ForegroundColor Yellow
@@ -2216,7 +2245,7 @@ function Invoke-RegionPicker([int]$countdown = 0) {
     }
 
     Save-CaptureRegion $r
-    Write-Host ("Region set: " + $r.Width + "x" + $r.Height + " at (" + $r.Left + "," + $r.Top + ")") -ForegroundColor Green
+    Write-Info ("Region set: " + $r.Width + "x" + $r.Height + " at (" + $r.Left + "," + $r.Top + ")") 'Green'
 
     # This window is drawn on top of everything, so if it overlaps the region
     # every later capture would photograph the console instead of the question.
@@ -2242,7 +2271,7 @@ function Invoke-RegionPicker([int]$countdown = 0) {
     # Prove the rectangle right now instead of on the first hotkey press: one
     # OCR of the chosen area, printed as text. Wrong region becomes obvious
     # immediately, and the OCR worker is warm for the first real question.
-    Write-Host "Checking the region..." -ForegroundColor DarkGray
+    Write-Info "Checking the region..." 'DarkGray'
     try {
         $bmp = New-Object System.Drawing.Bitmap([int]$r.Width, [int]$r.Height)
         $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -2265,8 +2294,8 @@ function Invoke-RegionPicker([int]$countdown = 0) {
             Write-Host "That area has almost no text - press Ctrl+Alt+R and frame it again." -ForegroundColor Yellow
         }
         else {
-            Write-Host ("Region check: " + $probe.Length + " characters, first line:") -ForegroundColor Green
-            Write-Host ("  " + $firstLine) -ForegroundColor Gray
+            Write-Info ("Region check: " + $probe.Length + " characters, first line:") 'Green'
+            Write-Info ("  " + $firstLine) 'Gray'
         }
         Write-Log ("region check: " + $probe.Length + " chars")
     }
@@ -2404,3 +2433,5 @@ Write-Log "started"
 
 # Reached when the message loop ends (quit hotkey or window close).
 Stop-OcrDaemon
+
+
