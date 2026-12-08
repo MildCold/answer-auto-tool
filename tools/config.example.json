@@ -28,5 +28,6 @@
     "captureMode":  "foreground",
     "ocrTimeoutMs":  60000,
     "showText":  false,
-    "answerOnly":  true
+    "answerOnly":  true,
+    "voteCount":  2
 }

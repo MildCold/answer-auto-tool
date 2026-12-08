@@ -158,6 +158,7 @@ powershell -ExecutionPolicy Bypass -File answer-auto.ps1 -Once -Countdown 3
 | `cropTop` | 窗口模式下裁掉顶部多少像素 |
 | `answerOnly` | true 时只打印答案，不点击、不输入 |
 | `showText` | false 时窗口里只有答案；true 会额外打出抓取信息、OCR 原文、过程 |
+| `voteCount` | 同一题问模型 N 次取多数（2 或 3 更准，也更慢） |
 | `inject` | false 时只复制答案到剪贴板，不自动输入 |
 
 ---

@@ -597,6 +597,7 @@ if ($null -eq $cfg.ocrContrast) { $cfg | Add-Member -NotePropertyName ocrContras
 if ($null -eq $cfg.answerOnly) { $cfg | Add-Member -NotePropertyName answerOnly -NotePropertyValue $true -Force }
 # Off by default: the window shows the answer and nothing else.
 if ($null -eq $cfg.showText) { $cfg | Add-Member -NotePropertyName showText -NotePropertyValue $false -Force }
+if ($null -eq $cfg.voteCount) { $cfg | Add-Member -NotePropertyName voteCount -NotePropertyValue 1 -Force }
 if ($null -eq $cfg.mouseAnchor) { $cfg | Add-Member -NotePropertyName mouseAnchor -NotePropertyValue $true -Force }
 if ($null -eq $cfg.restoreCursor) { $cfg | Add-Member -NotePropertyName restoreCursor -NotePropertyValue $true -Force }
 if ($null -eq $cfg.ocrEnhance) { $cfg | Add-Member -NotePropertyName ocrEnhance -NotePropertyValue $true -Force }
@@ -1725,6 +1726,58 @@ function Invoke-OptionClick {
 # model, parse, answer-only / no-inject shortcuts, click a choice, or type.
 # Both capture paths share this, so a fix here cannot be applied to only one of
 # them - the reason the true/false bug survived was exactly that duplication.
+# Ask the model and, when voteCount > 1, ask it more than once and take the
+# majority. A single call is the old behaviour. Disagreement is reported rather
+# than hidden: an answer printed as "B/D" tells the user to check it, which is
+# better than a confident wrong letter.
+function Get-ModelAnswer([string]$Text, [string]$Scope) {
+    $votes = [int]$cfg.voteCount
+    if ($votes -lt 1) { $votes = 1 }
+
+    $results = New-Object System.Collections.ArrayList
+    # One extra call is allowed when the first batch ties, so voteCount=2
+    # usually costs 2 calls but can break a 1-1 tie with a third.
+    $maxCalls = $(if ($votes -gt 1) { $votes + 1 } else { 1 })
+    for ($i = 1; $i -le $maxCalls; $i++) {
+        $raw = Ask-Model $Text
+        $parsed = ConvertFrom-ModelAnswer $raw
+        $ans = $null
+        if ($null -ne $parsed -and -not [string]::IsNullOrWhiteSpace($parsed.Answer)) { $ans = $parsed.Answer }
+
+        [void]$results.Add([pscustomobject]@{ Answer = $ans; Parsed = $parsed; Raw = $raw })
+        Write-Log ($Scope + " vote " + $i + "/" + $maxCalls + ": " + $(if ($null -eq $ans) { '(none)' } else { $ans }) + "  raw=" + $raw)
+
+        if ($votes -gt 1) {
+            $nonNull = @($results | Where-Object { $null -ne $_.Answer })
+            if ($nonNull.Count -gt 0) {
+                $top = $nonNull | Group-Object Answer | Sort-Object Count -Descending | Select-Object -First 1
+                if ($top.Count -gt ($votes / 2)) { break }   # majority is already certain
+            }
+        }
+    }
+
+    $good = @($results | Where-Object { $null -ne $_.Answer })
+    if ($good.Count -eq 0) {
+        return [pscustomobject]@{ Answer = $null; Parsed = $null; Certain = $false; Votes = $results; Raw = $results[0].Raw }
+    }
+
+    $ranked = $good | Group-Object Answer | Sort-Object Count -Descending
+    $best = $ranked[0]
+    $certain = ($best.Count -gt ($good.Count / 2))
+
+    # Pick the parsed object that belongs to the winning answer.
+    $winner = $good | Where-Object { $_.Answer -eq $best.Name } | Select-Object -First 1
+
+    return [pscustomobject]@{
+        Answer  = $best.Name
+        Parsed  = $winner.Parsed
+        Certain = $certain
+        Votes   = $results
+        All     = @($ranked | ForEach-Object { $_.Name })
+        Raw     = $winner.Raw
+    }
+}
+
 function Invoke-AnswerPipeline {
     param(
         [string]$Text,
@@ -1735,18 +1788,29 @@ function Invoke-AnswerPipeline {
         [IntPtr]$WindowHandle
     )
 
-    Write-Info "Asking model..." 'Cyan'
-    $raw = Ask-Model $Text
-    $parsed = ConvertFrom-ModelAnswer $raw
+    # Log the exact input every time: without it there is no way to tell an
+    # OCR mistake from a model mistake after the fact.
+    $flat = ($Text -replace "`r?`n", " / ")
+    Write-Log ($Scope + " ocr text: " + $flat)
 
-    if ($null -eq $parsed -or [string]::IsNullOrWhiteSpace($parsed.Answer)) {
+    Write-Info "Asking model..." 'Cyan'
+    $vote = Get-ModelAnswer -Text $Text -Scope $Scope
+    $raw = $vote.Raw
+    $parsed = $vote.Parsed
+
+    if ($null -eq $parsed -or [string]::IsNullOrWhiteSpace($vote.Answer)) {
         Write-Host "Model gave no usable answer; raw reply copied to clipboard." -ForegroundColor Yellow
         try { Set-Clipboard -Value $raw } catch { }
         Write-Log ("model unusable; raw=" + $raw)
         return
     }
 
-    $answer = $parsed.Answer
+    $answer = $vote.Answer
+    if (-not $vote.Certain) {
+        $answer = ($vote.All -join "/")
+        Write-Host ("Model disagreed with itself: " + $answer + " - check this one.") -ForegroundColor Yellow
+    }
+
 
     if ($script:answerOnlyMode) {
         Show-Answer $answer
