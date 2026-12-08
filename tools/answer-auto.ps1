@@ -1,4 +1,5 @@
 <#
+
 .SYNOPSIS
     Auto-answer helper: hotkey -> screenshot -> OCR -> DeepSeek API -> inject answer.
 
@@ -49,6 +50,18 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Windows PowerShell normally starts in STA, but a host that starts us in
+# MTA (some IDEs, or -MTA) breaks WinForms, the clipboard and hotkeys. The
+# .cmd launcher passes -STA explicitly; this check catches the other cases.
+$apartment = [System.Threading.Thread]::CurrentThread.GetApartmentState().ToString()
+if ($apartment -ne 'STA') {
+    Write-Host ("This tool needs STA, but PowerShell is running in " + $apartment + " mode.") -ForegroundColor Red
+    Write-Host "Start it like this instead:" -ForegroundColor Yellow
+    Write-Host "  powershell -STA -ExecutionPolicy Bypass -File answer-auto.ps1" -ForegroundColor Gray
+    exit 1
+}
+
 
 # Resolve the script folder unconditionally: it is needed later for ocr-prep.cs
 # and config.json even when -Config was passed on the command line.
@@ -297,6 +310,24 @@ public static class DshAutoNative
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool GetCursorPos(out POINT point);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+
+    // Top-level window under a screen point. Region mode has no window handle
+    // to activate before clicking, so it asks the screen instead - otherwise the
+    // first click on an inactive window is eaten as an activation click.
+    public static IntPtr TopWindowAt(int x, int y)
+    {
+        POINT p = new POINT();
+        p.X = x;
+        p.Y = y;
+        IntPtr h = WindowFromPoint(p);
+        if (h == IntPtr.Zero) return h;
+        return GetAncestor(h, 2);   // GA_ROOT
+    }
+
     // Click at absolute screen coordinates.
     //
     // dwFlags position comes from MouseFlagOffset(), measured by the CLR above.
@@ -477,10 +508,22 @@ public sealed class DshPickOverlay : Form
 try { $null = [DshAutoNative]::SetProcessDPIAware() } catch { }
 
 $logPath = Join-Path $scriptDir 'answer-auto.log'
+
+# Keep the log from growing without bound: past 2 MB it is moved to .1 and a
+# fresh file starts. Checked every 200 writes, not once per line.
+$script:logWrites = 0
 function Write-Log([string]$msg) {
     try {
         $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $msg
         Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
+        $script:logWrites++
+        if (($script:logWrites % 200) -eq 0) {
+            $fi = Get-Item -LiteralPath $logPath -ErrorAction SilentlyContinue
+            if ($fi -and $fi.Length -gt 2MB) {
+                Move-Item -LiteralPath $logPath -Destination ($logPath + ".1") -Force -ErrorAction SilentlyContinue
+                Add-Content -LiteralPath $logPath -Value ((Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "  log rotated, previous " + $fi.Length + " bytes") -Encoding UTF8
+            }
+        }
     }
     catch { }
 }
@@ -1602,6 +1645,164 @@ function Find-OptionAnchor($words, [string]$letter) {
     }
 }
 
+function Invoke-OptionClick {
+    param(
+        [string]$Answer,
+        $Rows,
+        $Group,
+        [double]$OcrFactor,
+        [scriptblock]$GetOrigin,
+        [IntPtr]$WindowHandle,
+        [string]$Scope
+    )
+
+    $idx = [int][char]$Answer.ToUpper() - [int][char]'A'
+    $row = Find-OptionRow $Rows $Answer
+    $origin = & $GetOrigin
+    $ox = [double]$origin.X
+    $oy = [double]$origin.Y
+
+    # Mouse anchor: the option the cursor rests on pins the block, and the
+    # remaining rows follow the measured spacing.
+    $hover = $null
+    $cursorRelX = 0.0
+    if ($cfg.mouseAnchor -and $idx -ge 0) {
+        $pt = New-Object DshAutoNative+POINT
+        if ([DshAutoNative]::GetCursorPos([ref]$pt)) {
+            $cursorRelY = ([double]$pt.Y - $oy) * $OcrFactor
+            $cursorRelX = ([double]$pt.X - $ox) * $OcrFactor
+            $hover = Get-HoverAnchor $Rows $Group $cursorRelY
+            if ($null -ne $hover) {
+                Write-Log ($Scope + " hover anchor: cursorY=" + [int]$cursorRelY + " blockRow=" + $hover.Index + "/" + $hover.Count + " gap=" + [int]$hover.Gap)
+            }
+        }
+    }
+
+    if ($null -eq $row -and ($null -eq $hover -or $hover.Gap -le 5)) {
+        Write-Host ("Could not find a row for '" + $Answer + "'; typing instead.") -ForegroundColor Yellow
+        Write-Log ($Scope + " row for " + $Answer + " not found; rows=" + $Rows.Count)
+        return $false
+    }
+
+    if ($null -ne $hover -and $hover.Gap -gt 5) {
+        $delta = $idx - $hover.Index
+        $targetY = [double]$hover.Row.CenterY + ($delta * $hover.Gap)
+        $targetX = $cursorRelX
+        $how = "hover(row " + $hover.Index + ", gap " + [int]$hover.Gap + ", delta " + $delta + ")"
+    }
+    else {
+        $targetY = [double]$row.CenterY
+        $targetX = [double]$row.LeftX + 14
+        $how = "ocr row"
+    }
+
+    $screenX = [int]$ox + [int]($targetX / $OcrFactor)
+    $screenY = [int]$oy + [int]($targetY / $OcrFactor)
+
+    Write-Info ("Will click option {0} at screen ({1},{2})  via {3}" -f $Answer, $screenX, $screenY, $how) 'Cyan'
+    if ($cfg.choicePreviewSec -gt 0) {
+        Write-Host ("Preview: clicking in {0}s." -f $cfg.choicePreviewSec) -ForegroundColor Yellow
+        Start-Sleep -Seconds $cfg.choicePreviewSec
+    }
+
+    # An inactive window eats the first click as an activation click. Region
+    # mode has no handle of its own, so it asks the screen what is under the
+    # point that is about to be clicked.
+    $target = $WindowHandle
+    if ($target -eq [IntPtr]::Zero) { $target = [DshAutoNative]::TopWindowAt($screenX, $screenY) }
+    if ($target -ne [IntPtr]::Zero) {
+        try { [void][DshAutoNative]::ActivateWindow($target); Start-Sleep -Milliseconds 120 } catch { }
+    }
+
+    $clicked = [DshAutoNative]::ClickAt($screenX, $screenY, [bool]$cfg.restoreCursor)
+    Write-Log ($Scope + " click " + $Answer + " -> " + $clicked + " | " + [DshAutoNative]::LastClickNote + " via " + $how + " targetY=" + [int]$targetY)
+    if ($clicked) { Write-Host ("Clicked option {0}." -f $Answer) -ForegroundColor Green }
+    else { Write-Host "Click refused (the cursor could not be moved); typing instead." -ForegroundColor Yellow }
+    return $clicked
+}
+
+# Everything that happens after the screen has been turned into text: ask the
+# model, parse, answer-only / no-inject shortcuts, click a choice, or type.
+# Both capture paths share this, so a fix here cannot be applied to only one of
+# them - the reason the true/false bug survived was exactly that duplication.
+function Invoke-AnswerPipeline {
+    param(
+        [string]$Text,
+        $Words,
+        [double]$OcrFactor,
+        [string]$Scope,
+        [scriptblock]$GetOrigin,
+        [IntPtr]$WindowHandle
+    )
+
+    Write-Info "Asking model..." 'Cyan'
+    $raw = Ask-Model $Text
+    $parsed = ConvertFrom-ModelAnswer $raw
+
+    if ($null -eq $parsed -or [string]::IsNullOrWhiteSpace($parsed.Answer)) {
+        Write-Host "Model gave no usable answer; raw reply copied to clipboard." -ForegroundColor Yellow
+        try { Set-Clipboard -Value $raw } catch { }
+        Write-Log ("model unusable; raw=" + $raw)
+        return
+    }
+
+    $answer = $parsed.Answer
+
+    if ($script:answerOnlyMode) {
+        Show-Answer $answer
+        try { Set-Clipboard -Value $answer } catch { }
+        Write-Log ("answer-only: " + $answer)
+        return
+    }
+
+    if ($NoInject) {
+        try { Set-Clipboard -Value $answer } catch { }
+        Write-Host "Copied to clipboard (no injection)." -ForegroundColor Yellow
+        Write-Log ("no-inject; answer=" + $answer)
+        return
+    }
+
+    $optionLetters = Get-OptionLetters $Text
+    $rows = @(Get-OcrRows $Words)
+    $group = @(Get-OptionRowGroup $rows)
+    # A single letter answer plus a locatable option marker is enough to click;
+    # options on this platform often carry no letter glyph, so an option block
+    # of two or more rows also counts, A/B/C/D being that block from the top.
+    $isChoice = ($parsed.ChoiceOnly) -and ($answer -match '^[A-Fa-f]$') -and
+                (($optionLetters.Count -ge 1) -or ($group.Count -ge 2))
+
+    # Diagnostics: without these the log cannot explain why a choice was typed.
+    $flat = ($Text -replace "`r?`n", ' / ')
+    Write-Log ($Scope + " diag: letters=[" + ($optionLetters -join ',') + "] type=" + $parsed.Type +
+               " choiceOnly=" + $parsed.ChoiceOnly + " answer=" + $answer + " words=" + $Words.Count)
+    Write-Log ($Scope + " diag ocr: " + $flat.Substring(0, [Math]::Min(400, $flat.Length)))
+
+    if ($isChoice -and $cfg.clickChoices) {
+        Write-Info ("Choice question, options: " + ($optionLetters -join ' ')) 'Cyan'
+        $clicked = Invoke-OptionClick -Answer $answer -Rows $rows -Group $group -OcrFactor $OcrFactor `
+                                      -GetOrigin $GetOrigin -WindowHandle $WindowHandle -Scope $Scope
+        if ($clicked) { return }
+        # Invoke-OptionClick already explained why (row not found / click refused)
+    }
+    elseif ($isChoice) {
+        Write-Host "clickChoices is false; typing the letter instead." -ForegroundColor Yellow
+    }
+
+    if ($cfg.inject) {
+        Start-Sleep -Milliseconds 150
+        $n = [DshAutoNative]::SendUnicode($answer, $cfg.delayMs)
+        if ($cfg.enterAfter) {
+            Start-Sleep -Milliseconds 60
+            [DshAutoNative]::SendVirtualKey(0x0D)
+        }
+        Write-Log ($Scope + " typed " + $n + "/" + $answer.Length + " chars, answer=" + $answer)
+    }
+    else {
+        try { Set-Clipboard -Value $answer } catch { }
+        Write-Log ($Scope + " inject disabled; copied answer=" + $answer)
+    }
+}
+
 function Invoke-RegionCycle {
     Write-Info ("Capturing region: {0}x{1} at ({2},{3})" -f $cfg.regionWidth, $cfg.regionHeight, $cfg.regionLeft, $cfg.regionTop) 'Cyan'
 
@@ -1651,134 +1852,9 @@ function Invoke-RegionCycle {
         return
     }
 
-    Write-Info "Asking model..." 'Cyan'
-    $raw = Ask-Model $text
-    $parsed = ConvertFrom-ModelAnswer $raw
-
-    if ($null -eq $parsed -or [string]::IsNullOrWhiteSpace($parsed.Answer)) {
-        try { Set-Clipboard -Value $raw } catch { }
-        Write-Log ("model unusable; raw=" + $raw)
-        Write-Host ("Model had no usable answer (it replied: [" + $raw.Trim() + "])") -ForegroundColor Yellow
-        Write-Host "The capture probably holds no question. Re-pick the area and try again." -ForegroundColor Yellow
-        return
-    }
-
-    $answer = $parsed.Answer
-
-    if ($script:answerOnlyMode) {
-        Show-Answer $answer
-        try { Set-Clipboard -Value $answer } catch { }
-        Write-Log ("answer-only: " + $answer)
-        return
-    }
-
-    if ($NoInject) {
-        try { Set-Clipboard -Value $answer } catch { }
-        Write-Log ("no-inject; " + $answer)
-        return
-    }
-
-    # Choice question: click the option. OCR boxes are region-relative, so
-    # screen = region origin + box centre.
-    $optionLetters = Get-OptionLetters $text
-    $lettersJoined = ($optionLetters -join ',')
-
-    # Diagnostics: without these the log cannot explain why a choice was typed.
-    Write-Log ("region diag: letters=[" + $lettersJoined + "] type=" + $parsed.Type +
-               " choiceOnly=" + $parsed.ChoiceOnly + " answer=" + $answer +
-               " words=" + $words.Count)
-    Write-Log ("region diag ocr: " + ($text -replace "`r?`n", ' / ').Substring(0, [Math]::Min(400, ($text -replace "`r?`n", ' / ').Length)))
-
-    # A single letter answer plus a locatable option marker is enough to click;
-    # requiring two OR MORE detected markers was too strict and made every
-    # choice question fall through to typing.
-    $answerIsLetter = ($answer -match '^[A-Fa-f]$')
-    # Options on this platform carry no letter glyph, so a missing marker must
-    # not block the click: an option block of 2+ rows is enough, A/B/C/D being
-    # that block's rows from the top.
-    $allRows = @(Get-OcrRows $words)
-    $optGroup = @(Get-OptionRowGroup $allRows)
-    $isChoice = ($parsed.ChoiceOnly -and $answerIsLetter -and
-                 (($optionLetters.Count -ge 1) -or ($optGroup.Count -ge 2)))
-
-    if ($isChoice -and $cfg.clickChoices) {
-        Write-Host ("Choice question, options found: " + $lettersJoined) -ForegroundColor Cyan
-
-        # Vertical-order targeting: options stack top-to-bottom, so the answer
-        # letter maps to the N-th option row. This works even when OCR mangles
-        # the letter glyph itself.
-        $rows = $allRows
-        foreach ($r in $rows) {
-            Write-Log ("row y=" + [int]$r.CenterY + " x=" + [int]$r.LeftX + " [" + (Get-RowOptionLetter $r.Text) + "] " + $r.Text.Substring(0, [Math]::Min(40, $r.Text.Length)))
-        }
-
-        $row = Find-OptionRow $rows $answer
-        $idx = -1
-        if ($answerIsLetter) { $idx = [int][char]$answer.ToUpper() - [int][char]'A' }
-
-        # Mouse anchor: the option the cursor rests on pins the block, and the
-        # remaining rows follow the measured spacing.
-        $hover = $null
-        $cursorRelX = 0.0
-        if ($cfg.mouseAnchor -and $idx -ge 0) {
-            $pt = New-Object DshAutoNative+POINT
-            if ([DshAutoNative]::GetCursorPos([ref]$pt)) {
-                $cursorRelY = ([double]$pt.Y - [double]$cfg.regionTop) * $ocrFactor
-                $cursorRelX = ([double]$pt.X - [double]$cfg.regionLeft) * $ocrFactor
-                $hover = Get-HoverAnchor $rows $optGroup $cursorRelY
-                if ($null -ne $hover) {
-                    Write-Log ("hover anchor: cursorY=" + [int]$cursorRelY + " blockRow=" + $hover.Index + "/" + $hover.Count + " gap=" + [int]$hover.Gap)
-                }
-                else {
-                    Write-Log ("hover anchor: cursor not on an option (cursorY=" + [int]$cursorRelY + ")")
-                }
-            }
-        }
-
-        if ($null -eq $row -and ($null -eq $hover -or $hover.Gap -le 5)) {
-            Write-Host ("Could not find a row for '" + $answer + "'; typing instead.") -ForegroundColor Yellow
-            Write-Log ("region row for " + $answer + " not found; rows=" + $rows.Count + " letters=[" + $lettersJoined + "]")
-        }
-        else {
-            if ($null -ne $hover -and $hover.Gap -gt 5) {
-                # extrapolate from the hovered row
-                $delta = $idx - $hover.Index
-                $targetY = [double]$hover.Row.CenterY + ($delta * $hover.Gap)
-                $targetX = $cursorRelX
-                $how = "hover(row " + $hover.Index + ", gap " + [int]$hover.Gap + ", delta " + $delta + ")"
-            }
-            else {
-                $targetY = [double]$row.CenterY
-                $targetX = [double]$row.LeftX + 14
-                $how = "ocr row"
-            }
-
-            $screenX = [int]$cfg.regionLeft + [int]($targetX / $ocrFactor)
-            $screenY = [int]$cfg.regionTop + [int]($targetY / $ocrFactor)
-
-            Write-Info ("Will click option {0} at screen ({1},{2})  via {3}" -f $answer, $screenX, $screenY, $how) 'Cyan'
-            if ($cfg.choicePreviewSec -gt 0) {
-                Write-Host ("Preview: clicking in {0}s." -f $cfg.choicePreviewSec) -ForegroundColor Yellow
-                Start-Sleep -Seconds $cfg.choicePreviewSec
-            }
-            # An inactive window eats the first click as an activation click.
-            try { [void][DshAutoNative]::ActivateWindow($hwnd); Start-Sleep -Milliseconds 120 } catch { }
-            $clicked = [DshAutoNative]::ClickAt($screenX, $screenY, [bool]$cfg.restoreCursor)
-            Write-Log ("region-mode click " + $answer + " -> " + $clicked + " | " + [DshAutoNative]::LastClickNote + " via " + $how + " targetY=" + [int]$targetY)
-            if ($clicked) {
-                Write-Host ("Clicked option {0}." -f $answer) -ForegroundColor Green
-                return
-            }
-            Write-Host "Click refused (the cursor could not be moved); typing instead." -ForegroundColor Yellow
-        }
-    }
-
-    if ($cfg.inject) {
-        Start-Sleep -Milliseconds 150
-        $n = [DshAutoNative]::SendUnicode($answer, $cfg.delayMs)
-        Write-Log ("region-mode typed " + $n + "/" + $answer.Length + " chars, answer=" + $answer)
-    }
-    return
+    Invoke-AnswerPipeline -Text $text -Words $words -OcrFactor $ocrFactor -Scope 'region' `
+                          -GetOrigin { @{ X = $cfg.regionLeft; Y = $cfg.regionTop } } `
+                          -WindowHandle ([IntPtr]::Zero)
 }
 
 function Invoke-Cycle {
@@ -1915,124 +1991,14 @@ function Invoke-Cycle {
         return
     }
 
-    Write-Info "Asking model..." 'Cyan'
-    $raw = Ask-Model $text
-    $parsed = ConvertFrom-ModelAnswer $raw
-
-    if ($null -eq $parsed -or [string]::IsNullOrWhiteSpace($parsed.Answer)) {
-        Write-Host "Model gave no usable answer, copying raw to clipboard." -ForegroundColor Yellow
-        try { Set-Clipboard -Value $raw } catch { }
-        Write-Log ("model unusable; raw=" + $raw)
-        return
-    }
-
-    $answer = $parsed.Answer
-
-    if ($script:answerOnlyMode) {
-        Show-Answer $answer
-        try { Set-Clipboard -Value $answer } catch { }
-        Write-Log ("answer-only: " + $answer)
-        return
-    }
-
-    if ($NoInject) {
-        try { Set-Clipboard -Value $answer } catch { }
-        Write-Host "Copied to clipboard (no injection)." -ForegroundColor Yellow
-        Write-Log ("no-inject; answer=" + $answer)
-        return
-    }
-
-    # ---------- choice questions: click instead of typing ----------
-    $optionLetters = Get-OptionLetters $text
-    $winRows = @(Get-OcrRows $words)
-    $winGroup = @(Get-OptionRowGroup $winRows)
-    $isChoice = ($parsed.ChoiceOnly) -and ($answer -match '^[A-Fa-f]$') -and
-                (($optionLetters.Count -ge 1) -or ($winGroup.Count -ge 2))
-
-    if ($isChoice) {
-        Write-Info ("Detected choice question, options: " + ($optionLetters -join ' ')) 'Cyan'
-
-        if (-not $cfg.clickChoices) {
-            Write-Host "clickChoices is false; typing the letter instead." -ForegroundColor Yellow
-        }
-        else {
-            # Vertical-order targeting, same as region mode, plus the optional
-            # mouse anchor when the cursor rests on one of the options.
-            $rows = $winRows
-            $row = Find-OptionRow $rows $answer
-            $idx = [int][char]$answer.ToUpper() - [int][char]'A'
-
-            $rect = New-Object DshAutoNative+RECT
-            $null = [DshAutoNative]::GetWindowRect($hwnd, [ref]$rect)
-
-            $hover = $null
-            $cursorRelX = 0.0
-            if ($cfg.mouseAnchor -and $idx -ge 0) {
-                $pt = New-Object DshAutoNative+POINT
-                if ([DshAutoNative]::GetCursorPos([ref]$pt)) {
-                    $cursorRelY = ([double]$pt.Y - [double]$rect.Top) * $ocrFactor
-                    $cursorRelX = ([double]$pt.X - [double]$rect.Left) * $ocrFactor
-                    $hover = Get-HoverAnchor $rows $winGroup $cursorRelY
-                    if ($null -ne $hover) {
-                        Write-Log ("window hover anchor: cursorY=" + [int]$cursorRelY + " blockRow=" + $hover.Index + "/" + $hover.Count + " gap=" + [int]$hover.Gap)
-                    }
-                }
-            }
-
-            if ($null -eq $row -and ($null -eq $hover -or $hover.Gap -le 5)) {
-                Write-Host ("Could not find a row for '" + $answer + "'; typing instead.") -ForegroundColor Yellow
-                Write-Log ("window row for " + $answer + " not found; rows=" + $rows.Count)
-            }
-            else {
-                if ($null -ne $hover -and $hover.Gap -gt 5) {
-                    $delta = $idx - $hover.Index
-                    $targetY = [double]$hover.Row.CenterY + ($delta * $hover.Gap)
-                    $targetX = $cursorRelX
-                    $how = "hover(row " + $hover.Index + ", gap " + [int]$hover.Gap + ", delta " + $delta + ")"
-                }
-                else {
-                    $targetY = [double]$row.CenterY
-                    $targetX = [double]$row.LeftX + 14
-                    $how = "ocr row"
-                }
-
-                # OCR coords live in the enhanced bitmap space; divide them back.
-                $screenX = $rect.Left + [int]($targetX / $ocrFactor)
-                $screenY = $rect.Top + [int]($targetY / $ocrFactor)
-
-                Write-Info ("Will click option {0} at screen ({1},{2})  via {3}" -f $answer, $screenX, $screenY, $how) 'Cyan'
-
-                if ($cfg.choicePreviewSec -gt 0) {
-                    Write-Host ("Preview: clicking in {0}s. Move the mouse away if this looks wrong." -f $cfg.choicePreviewSec) -ForegroundColor Yellow
-                    Start-Sleep -Seconds $cfg.choicePreviewSec
-                }
-
-                # An inactive window eats the first click as an activation click.
-                try { [void][DshAutoNative]::ActivateWindow($hwnd); Start-Sleep -Milliseconds 120 } catch { }
-                $clicked = [DshAutoNative]::ClickAt($screenX, $screenY, [bool]$cfg.restoreCursor)
-                Write-Log ("window click " + $answer + " -> " + $clicked + " | " + [DshAutoNative]::LastClickNote + " via " + $how + " targetY=" + [int]$targetY)
-                if ($clicked) {
-                    Write-Host ("Clicked option {0}." -f $answer) -ForegroundColor Green
-                    return
-                }
-                Write-Host "Click refused (the cursor could not be moved); typing instead." -ForegroundColor Yellow
-            }
-        }
-    }
-
-    if ($cfg.inject) {
-        Start-Sleep -Milliseconds 150
-        $n = [DshAutoNative]::SendUnicode($answer, $cfg.delayMs)
-        if ($cfg.enterAfter) {
-            Start-Sleep -Milliseconds 60
-            [DshAutoNative]::SendVirtualKey(0x0D)
-        }
-        Write-Log ("injected " + $n + "/" + $answer.Length + " chars to [" + $targetTitle + "] answer=" + $answer)
-    }
-    else {
-        try { Set-Clipboard -Value $answer } catch { }
-        Write-Log ("inject disabled; copied answer=" + $answer)
-    }
+    $winHwnd = $hwnd
+    Invoke-AnswerPipeline -Text $text -Words $words -OcrFactor $ocrFactor -Scope 'window' `
+                          -GetOrigin {
+                              $r = New-Object DshAutoNative+RECT
+                              $null = [DshAutoNative]::GetWindowRect($winHwnd, [ref]$r)
+                              @{ X = $r.Left; Y = $r.Top }
+                          } `
+                          -WindowHandle $winHwnd
 }
 
 # ---------------- region picker ----------------

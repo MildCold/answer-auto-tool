@@ -1,4 +1,4 @@
-# 密钥与本地状态，绝不提交
+﻿# 密钥与本地状态，绝不提交
 config.json
 config.json.bak
 *.bak
@@ -12,3 +12,7 @@ desktop.ini
 *.swp
 .vs/
 .idea/
+
+# 本地截图/临时文件
+*.png
+tools/*.txt

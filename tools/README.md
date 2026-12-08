@@ -9,6 +9,7 @@
 | `setup-python.ps1` | 自动找 Python、查 OCR 依赖、写进 config.json；`-Install` 连 Python 本体都自动装 |
 | `diagnose.ps1` | 诊断：列出窗口、试抓屏、看 OCR 读到了什么 |
 | `test-key.ps1` | 测 API Key 是否有效 |
+| `tests.ps1` | 单元测试：改完 `answer-auto.ps1` 跑一次 |
 | `fix-input.ps1` | 键盘卡住时急救 |
 | `fix-touchpad.ps1` | 鼠标/触摸板点不了时急救（抬起卡住的按键） |
 | `config.json` | 配置（含 Key，别外传） |
