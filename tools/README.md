@@ -5,6 +5,7 @@
 | `answer-auto.ps1` | **主程序**：抓屏 → OCR → 问模型 → 点选项 / 打字（框选区域已内置） |
 | `run-answer-auto.cmd` | 启动器（双击即用） |
 | `ocr_daemon.py` | RapidOCR 常驻进程（由主程序自动拉起，不用手动跑） |
+| `lan-proxy.py` | 内网网关：跑在能上网的机器上，给内网机器转发模型请求 |
 | `ocr-prep.cs` | 退回系统 OCR 时的预处理（放大/反色） |
 | `setup-python.ps1` | 自动找 Python、查 OCR 依赖、写进 config.json；`-Install` 连 Python 本体都自动装 |
 | `diagnose.ps1` | 诊断：列出窗口、试抓屏、看 OCR 读到了什么 |

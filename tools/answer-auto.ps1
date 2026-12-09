@@ -579,7 +579,9 @@ if ($cfg.apiKey -match 'REPLACE|YOUR_KEY|YOUR_DEEPSEEK|sk-xxx|sk-\.\.\.') {
     exit 1
 }
 
-if ($cfg.apiKey -notmatch '^sk-') {
+# Only the official endpoint needs a real sk- key. A LAN gateway or a local
+# model server takes any placeholder, so do not nag in that case.
+if (([string]$cfg.apiUrl -match 'api\.deepseek\.com') -and ($cfg.apiKey -notmatch '^sk-')) {
     Write-Host "Warning: apiKey does not start with 'sk-'. DeepSeek keys look like sk-xxxxxxxx." -ForegroundColor Yellow
 }
 
